@@ -3,7 +3,6 @@ import zoneinfo
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from xml.dom import minidom
 
 import httpx2
 import pylast
@@ -23,20 +22,20 @@ from main.discography import get_missing_songs, get_review_artist
 from main.lastfm_service import (
     artist_slug,
     extract_albums_from_table,
-    get_album_tracks,
-    get_artist_top_albums,
-    get_artist_top_tracks,
-    get_similar_tracks,
-    get_track_album,
     scrape_studio_albums,
     scrobble,
-    straighten_quotes,
     track_slug,
+)
+from main.listenbrainz_service import (
+    get_artist_top_recordings,
+    get_recording_listens,
+    get_release,
+    get_similar_recordings,
 )
 from main.lyrics import BrowserCheckError, scrape_billboards
 from main.management.commands.fetchsimilars import MAX_FAILURES_IN_A_ROW
 from main.models import Album, Artist, History, Rating, Similar, Song
-from main.musicfiles import read_artist_mbid, recheck_metadata
+from main.musicfiles import read_artist_mbid, read_recording_mbid, recheck_metadata
 from main.plays import (
     MIN_HISTORY_FOR_NEW_SONGS,
     NUM_SLOTS_IN_WINDOW,
@@ -54,7 +53,6 @@ from main.selectors import (
 from main.signals import retry_locked
 from main.similars import (
     HIT_MIN_PLAYS,
-    SIMILARS_FETCH_LIMIT,
     _get_seed_ids,
     get_recommended_album,
     has_unfetched_seeds,
@@ -598,7 +596,7 @@ def test_album_art_not_modified_since_the_file_changed(client, cached_art):
     assert response.status_code == 304
 
 
-# similar songs: fetched from last.fm per seed song, recommended by the album of the top hit
+# similar songs: fetched from ListenBrainz per seed song, recommended by the album of the top hit
 
 
 def _make_album_song(album, name, **fields):
@@ -618,13 +616,14 @@ def _make_album_song(album, name, **fields):
 
 
 def _make_similar(song, artist_name, score, track_name='Hit', playcount=HIT_MIN_PLAYS):
-    """Create a similar song recommended by the library song."""
+    """Create a similar song recommended by the library song, on '<artist> Album'."""
     return Similar.objects.create(
         song=song,
         artist_name=artist_name,
         artist_slug=artist_slug(artist_name),
         track_name=track_name,
         track_slug=track_slug(track_name),
+        release_mbid=f'{artist_name} Album',
         match=score,
         playcount=playcount,
         score=score,
@@ -632,9 +631,15 @@ def _make_similar(song, artist_name, score, track_name='Hit', playcount=HIT_MIN_
     )
 
 
-def _similar_track(artist, name='Hit', match=0.5, playcount=HIT_MIN_PLAYS):
-    """A similar song as last.fm's fetch returns it."""
-    return {'artist': artist, 'name': name, 'match': match, 'playcount': playcount}
+def _similar_track(artist, name='Hit', score=10):
+    """A similar song as the ListenBrainz fetch returns it."""
+    return {
+        'recording_mbid': f'{artist}-{name}',
+        'name': name,
+        'artist': artist,
+        'release_mbid': f'{artist} Album',
+        'score': score,
+    }
 
 
 @pytest.fixture()
@@ -671,62 +676,106 @@ def seed_songs(db):
 
 
 @pytest.fixture()
-def seed_artists(seed_songs):
-    """The seed artist and Måneskin."""
-    return Artist.objects.get(name='Seed Artist'), Artist.objects.get(name='Måneskin')
-
-
-@pytest.fixture()
-def lastfm(settings):
-    """Last.fm enabled with the network mocked."""
-    settings.LASTFM_ENABLE = True
-    with patch('main.lastfm_service.get_network', autospec=True) as mock_network:
-        yield mock_network.return_value
-
-
-@pytest.fixture()
-def similar_tracks(settings):
-    """Last.fm enabled with the similar songs fetch mocked."""
-    settings.LASTFM_ENABLE = True
-    with patch('main.similars.get_similar_tracks', autospec=True, return_value=[]) as mock:
+def song_files_exist():
+    """Every song's file is on disk."""
+    with patch('main.models.Song.file_exists', autospec=True, return_value=True) as mock:
         yield mock
 
 
-def test_similar_tracks_reads_playcount_and_artist(lastfm):
-    """The response gives each song's artist, match and playcount, which pylast would drop."""
-    lastfm.get_track.return_value._get_params.return_value = {}
-    lastfm.get_track.return_value._request.return_value = minidom.parseString(
-        '<lfm><similartracks><track><name>Hit</name><playcount>12</playcount>'
-        '<match>0.5</match><artist><name>New Band</name></artist></track>'
-        '</similartracks></lfm>'
+@pytest.fixture()
+def similar_tracks(song_files_exist):
+    """The seed's recording id read, the similar songs fetch mocked, every song 7 listens."""
+    with (
+        patch('main.similars.read_recording_mbid', autospec=True, return_value='rec') as mock_read,
+        patch('main.similars.get_similar_recordings', autospec=True, return_value=[]) as mock,
+        patch(
+            'main.similars.get_recording_listens',
+            autospec=True,
+            side_effect=lambda mbids: dict.fromkeys(mbids, 7),
+        ),
+    ):
+        mock.read = mock_read
+        yield mock
+
+
+def _json_response(status: int, url: str, data) -> httpx2.Response:
+    """A JSON response tied to its request, so raise_for_status works on it."""
+    return httpx2.Response(status, json=data, request=httpx2.Request('GET', url))
+
+
+@patch('main.listenbrainz_service.CLIENT.get', autospec=True)
+def test_similar_recordings_return_plain_data(mock_get):
+    """Each song comes with its artist, release and co-listen score; one without an id is out."""
+    item = {
+        'recording_mbid': 'rec',
+        'recording_name': 'Hit',
+        'artist_credit_name': 'New Band',
+        'release_mbid': None,
+        'score': 9,
+    }
+    mock_get.return_value = _json_response(
+        200, 'https://labs', [item, {**item, 'recording_mbid': None}]
     )
 
-    assert get_similar_tracks('Band', 'Song', 250) == [_similar_track('New Band', playcount=12)]
-
-
-def test_similar_tracks_retries_network_error(lastfm):
-    """A timed out handshake is retried, so one slow connection does not lose the update."""
-    lastfm.get_track.return_value._get_params.return_value = {}
-    lastfm.get_track.return_value._request.side_effect = [
-        pylast.NetworkError(None, TimeoutError('handshake timed out')),
-        minidom.parseString('<lfm></lfm>'),
+    assert get_similar_recordings('seed') == [
+        {
+            'recording_mbid': 'rec',
+            'name': 'Hit',
+            'artist': 'New Band',
+            'release_mbid': '',
+            'score': 9,
+        }
     ]
 
-    assert get_similar_tracks('Band', 'Song', 250) == []
 
-
-def test_similar_tracks_gives_up_after_network_errors(lastfm, caplog):
-    """Every attempt failing raises, without logging the network's keys."""
-    lastfm.get_track.return_value._get_params.return_value = {}
-    # the error holds the network, whose repr carries the api key, secret and session key
-    lastfm.get_track.return_value._request.side_effect = pylast.NetworkError(
-        'api-secret', TimeoutError('handshake timed out')
+@patch('main.listenbrainz_service.CLIENT.post', autospec=True)
+def test_recording_listens_without_listens_are_zero(mock_post):
+    """A recording ListenBrainz has no count for has 0 listens."""
+    mock_post.return_value = _json_response(
+        200, 'https://api', [{'recording_mbid': 'rec', 'total_listen_count': None}]
     )
 
-    with pytest.raises(pylast.NetworkError):
-        get_similar_tracks('Band', 'Song', 250)
+    assert get_recording_listens(['rec']) == {'rec': 0}
 
-    assert 'api-secret' not in caplog.text
+
+@patch('main.listenbrainz_service.CLIENT.post', autospec=True)
+def test_recording_listens_of_none_asks_nothing(mock_post):
+    """No recordings, no call."""
+    get_recording_listens([])
+
+    mock_post.assert_not_called()
+
+
+@patch('main.listenbrainz_service.CLIENT.get', autospec=True)
+def test_artist_top_recordings_send_the_token(mock_get, settings):
+    """The endpoint refuses calls without the user token."""
+    settings.LISTENBRAINZ_TOKEN = 'secret'  # noqa: S105
+    mock_get.return_value = _json_response(200, 'https://api', [])
+
+    get_artist_top_recordings('artist')
+
+    assert mock_get.call_args.kwargs['headers']['Authorization'] == 'Token secret'
+
+
+@patch('main.listenbrainz_service.time.sleep', autospec=True)
+@patch('main.listenbrainz_service.CLIENT.get', autospec=True)
+def test_release_retries_while_musicbrainz_is_busy(mock_get, mock_sleep):
+    """A busy 503 is retried; the release comes with its album page and tracks."""
+    release = {
+        'title': 'Album',
+        'release-group': {'id': 'rg'},
+        'media': [{'tracks': [{'title': 'Hit', 'recording': {'id': 'rec'}}]}],
+    }
+    mock_get.side_effect = [
+        _json_response(503, 'https://mb', {}),
+        _json_response(200, 'https://mb', release),
+    ]
+
+    assert get_release('release') == {
+        'name': 'Album',
+        'url': 'https://listenbrainz.org/album/rg/',
+        'tracks': [('Hit', 'rec')],
+    }
 
 
 def test_seed_songs_are_each_artists_best_best_artist_first(seed_songs):
@@ -739,19 +788,21 @@ def test_seed_songs_are_each_artists_best_best_artist_first(seed_songs):
 
 
 def test_update_similars_queries_best_seed_song(similar_tracks, seed_songs):
-    """The best song of the best rated artist is fetched first, with quotes straightened."""
+    """The best song of the best rated artist is fetched first, by its recording id."""
+    best, _, _ = seed_songs
+
     update_next_similar_song()
 
-    similar_tracks.assert_called_once_with('Seed Artist', "Top Song's", SIMILARS_FETCH_LIMIT)
+    similar_tracks.read.assert_called_once_with(best)
 
 
 def test_update_similars_saves_only_new_artists(similar_tracks, seed_songs):
     """Owned artists (accents aside), repeated and unsluggable songs are skipped."""
     similar_tracks.return_value = [
-        _similar_track('Maneskin', match=1.0),
-        _similar_track('New Band', match=0.5),
-        _similar_track('New Band', 'Hit (Live)', match=0.4),
-        _similar_track('(-)', match=0.3),
+        _similar_track('Maneskin', score=10),
+        _similar_track('New Band', score=5),
+        _similar_track('New Band', 'Hit (Live)', score=4),
+        _similar_track('(-)', score=3),
     ]
 
     update_next_similar_song()
@@ -759,15 +810,30 @@ def test_update_similars_saves_only_new_artists(similar_tracks, seed_songs):
     assert list(Similar.objects.values_list('artist_slug', 'track_slug')) == [('new-band', 'hit')]
 
 
-def test_update_similars_scores_match_by_artist_percentile(similar_tracks, seed_songs):
-    """The second of two artists counts for half."""
-    best, low, _ = seed_songs
-    Song.objects.filter(id__in=[best.id, low.id]).update(similars_at=timezone.now())
-    similar_tracks.return_value = [_similar_track('New Band', match=0.5)]
+def test_update_similars_stores_listens_and_release(similar_tracks, seed_songs):
+    """The listen count is the playcount; the release is kept to look the album up by."""
+    similar_tracks.return_value = [_similar_track('New Band')]
 
     update_next_similar_song()
 
-    assert Similar.objects.get().score == 0.25
+    assert list(Similar.objects.values_list('playcount', 'release_mbid')) == [(7, 'New Band Album')]
+
+
+def test_update_similars_scores_match_by_artist_percentile(similar_tracks, seed_songs):
+    """The best similar song is the match of 1; the second of two artists counts for half."""
+    best, low, _ = seed_songs
+    Song.objects.filter(id__in=[best.id, low.id]).update(similars_at=timezone.now())
+    similar_tracks.return_value = [
+        _similar_track('Top Band', score=10),
+        _similar_track('New Band', score=5),
+    ]
+
+    update_next_similar_song()
+
+    assert dict(Similar.objects.values_list('artist_slug', 'score')) == {
+        'top-band': 0.5,
+        'new-band': 0.25,
+    }
 
 
 def test_update_similars_marks_seed_done(similar_tracks, seed_songs):
@@ -780,28 +846,35 @@ def test_update_similars_marks_seed_done(similar_tracks, seed_songs):
     assert best.similars_at is not None
 
 
-def test_update_similars_marks_unknown_song_done(similar_tracks, seed_songs):
-    """A song last.fm does not know must not block the songs after it."""
+def test_update_similars_marks_song_without_recording_id_done(similar_tracks, seed_songs):
+    """A song with no recording id in its tags has nothing to find and must not block the rest."""
     best, _, _ = seed_songs
-    similar_tracks.side_effect = pylast.WSError(None, '6', 'Track not found')
+    similar_tracks.read.return_value = None
 
     update_next_similar_song()
 
     best.refresh_from_db()
-    assert best.similars_at is not None
+    assert (best.similars_at is not None, similar_tracks.called) == (True, False)
 
 
 def test_update_similars_retries_after_outage(similar_tracks, seed_songs):
-    """A last.fm outage leaves the song to be fetched on the next update."""
+    """A ListenBrainz outage leaves the song to be fetched on the next update."""
     best, _, _ = seed_songs
-    similar_tracks.side_effect = pylast.WSError(
-        None, 503, 'Connection to the API failed with HTTP code 503'
-    )
+    similar_tracks.side_effect = httpx2.ConnectError('unreachable')
 
     assert update_next_similar_song() is False
 
     best.refresh_from_db()
     assert best.similars_at is None
+
+
+def test_update_similars_retries_seed_with_missing_file(
+    similar_tracks, song_files_exist, seed_songs
+):
+    """A file away while it is moved leaves the song for the next update."""
+    song_files_exist.return_value = False
+
+    assert update_next_similar_song() is False
 
 
 def test_update_similars_drops_former_seed(similar_tracks, seed_songs):
@@ -826,7 +899,7 @@ def test_update_similars_refetches_oldest_seed(similar_tracks, seed_songs):
 
     update_next_similar_song()
 
-    similar_tracks.assert_called_once_with('Måneskin', "Beggin' (Live)", SIMILARS_FETCH_LIMIT)
+    similar_tracks.read.assert_called_once_with(owned)
 
 
 def test_update_similars_skips_refetch_within_interval(similar_tracks, seed_songs):
@@ -842,24 +915,15 @@ def test_update_similars_refetch_replaces_old_songs(similar_tracks, seed_songs):
     """A refetch drops the seed's previous songs instead of adding duplicates."""
     best, _, _ = seed_songs
     _make_similar(best, 'New Band', 0.3)
-    similar_tracks.return_value = [_similar_track('New Band', match=0.5)]
+    similar_tracks.return_value = [_similar_track('New Band')]
 
     update_next_similar_song()
 
-    assert list(Similar.objects.values_list('match', flat=True)) == [0.5]
+    assert list(Similar.objects.values_list('match', flat=True)) == [1.0]
 
 
-def test_update_similars_empty_library_skips_lastfm(similar_tracks, db):
+def test_update_similars_empty_library_skips_listenbrainz(similar_tracks, db):
     """Nothing is fetched without songs."""
-    update_next_similar_song()
-
-    similar_tracks.assert_not_called()
-
-
-def test_update_similars_disabled_skips_lastfm(similar_tracks, settings, seed_songs):
-    """Without last.fm credentials nothing is fetched."""
-    settings.LASTFM_ENABLE = False
-
     update_next_similar_song()
 
     similar_tracks.assert_not_called()
@@ -878,7 +942,7 @@ def test_fetchsimilars_stops_on_outage_and_resumes_after_blip(
     """Passing failures are retried, but failures in a row stop the command."""
     sleep = MagicMock()
     monkeypatch.setattr('main.management.commands.fetchsimilars.time.sleep', sleep)
-    outage = pylast.WSError(None, 503, 'Connection to the API failed with HTTP code 503')
+    outage = httpx2.ConnectError('unreachable')
     similar_tracks.side_effect = [outage, [], *[outage] * MAX_FAILURES_IN_A_ROW]
 
     call_command('fetchsimilars')
@@ -886,30 +950,29 @@ def test_fetchsimilars_stops_on_outage_and_resumes_after_blip(
     assert sleep.call_count == 1 + MAX_FAILURES_IN_A_ROW
 
 
-@pytest.fixture()
-def lastfm_albums():
-    """Every hit is on '<artist> Album' of 8 tracks, except hits of the bands below.
+ALBUM_TRACKS = ['Hit', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth']
+ALBUM_LISTENS = {'Second': 500, 'Third': 400, 'Fourth': 300}
 
-    Single Band's hit is on a single, its top album stands in. Empty Band has no albums at all.
-    """
-    tracks = ['Hit', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth']
-    playcounts = {'second': 500, 'third': 400, 'fourth': 300}
+
+@pytest.fixture()
+def releases():
+    """Every hit is on '<artist> Album' of 8 tracks, except Single Band's, filed under a single."""
     with (
-        patch('main.similars.get_track_album', autospec=True) as mock_album,
-        patch('main.similars.get_artist_top_albums', autospec=True) as mock_top_albums,
-        patch('main.similars.get_album_tracks', autospec=True) as mock_tracks,
-        patch('main.similars.get_track_playcounts', autospec=True, return_value=playcounts),
+        patch('main.similars.get_release', autospec=True) as mock_release,
+        patch(
+            'main.discography.get_recording_listens',
+            autospec=True,
+            side_effect=lambda mbids: {mbid: ALBUM_LISTENS.get(mbid, 0) for mbid in mbids},
+        ),
     ):
-        mock_album.side_effect = lambda name, title: (
-            None if name == 'Empty Band' else (f'{name} Album', f'url-{name}')
-        )
-        mock_top_albums.side_effect = lambda name, limit: (
-            [] if name == 'Empty Band' else [('Top Album', 100, 'url-top')]
-        )
-        mock_tracks.side_effect = lambda name, album: (
-            ['Hit'] if album == 'Single Band Album' else tracks
-        )
-        yield mock_album
+        mock_release.side_effect = lambda mbid: {
+            'name': mbid,
+            'url': f'url-{mbid}',
+            'tracks': [
+                (name, name) for name in (['Hit'] if mbid == 'Single Band Album' else ALBUM_TRACKS)
+            ],
+        }
+        yield mock_release
 
 
 def test_recommended_album_cold_start(db):
@@ -917,7 +980,7 @@ def test_recommended_album_cold_start(db):
     assert get_recommended_album() is None
 
 
-def test_recommended_album_sums_scores_across_seeds(lastfm_albums, seed_songs):
+def test_recommended_album_sums_scores_across_seeds(releases, seed_songs):
     """Two weaker recommendations beat one strong one."""
     best, low, _ = seed_songs
     _make_similar(best, 'New Band', 0.3)
@@ -927,7 +990,7 @@ def test_recommended_album_sums_scores_across_seeds(lastfm_albums, seed_songs):
     assert get_recommended_album()['name'] == 'New Band Album'
 
 
-def test_recommended_album_ranks_songs_not_artists(lastfm_albums, seed_songs):
+def test_recommended_album_ranks_songs_not_artists(releases, seed_songs):
     """Two songs by one artist do not add up."""
     best, _, _ = seed_songs
     _make_similar(best, 'New Band', 0.3, 'One')
@@ -937,7 +1000,7 @@ def test_recommended_album_ranks_songs_not_artists(lastfm_albums, seed_songs):
     assert get_recommended_album()['artist_name'] == 'Solo Band'
 
 
-def test_recommended_album_needs_enough_plays(lastfm_albums, seed_songs):
+def test_recommended_album_needs_enough_plays(releases, seed_songs):
     """A song under the minimum plays is no hit, however similar."""
     best, _, _ = seed_songs
     _make_similar(best, 'Obscure Band', 0.9, playcount=HIT_MIN_PLAYS - 1)
@@ -946,7 +1009,7 @@ def test_recommended_album_needs_enough_plays(lastfm_albums, seed_songs):
     assert get_recommended_album()['artist_name'] == 'New Band'
 
 
-def test_recommended_album_lists_hit_before_stand_out_tracks(lastfm_albums, seed_songs):
+def test_recommended_album_lists_hit_before_stand_out_tracks(releases, seed_songs):
     """The hit comes first with its stored plays, then the album's best others, three in all."""
     best, _, _ = seed_songs
     _make_similar(best, 'New Band', 0.6)
@@ -958,24 +1021,25 @@ def test_recommended_album_lists_hit_before_stand_out_tracks(lastfm_albums, seed
     ]
 
 
-def test_recommended_album_replaces_single_with_top_album(lastfm_albums, seed_songs):
-    """A hit filed under its single gets the artist's top album."""
+def test_recommended_album_skips_hit_filed_under_single(releases, seed_songs):
+    """A hit whose release is a single is passed over."""
     best, _, _ = seed_songs
-    _make_similar(best, 'Single Band', 0.6)
-
-    assert get_recommended_album()['name'] == 'Top Album'
-
-
-def test_recommended_album_skips_artist_without_albums(lastfm_albums, seed_songs):
-    """A hit by an artist last.fm has no albums for is passed over."""
-    best, _, _ = seed_songs
-    _make_similar(best, 'Empty Band', 0.9)
+    _make_similar(best, 'Single Band', 0.9)
     _make_similar(best, 'New Band', 0.3)
 
     assert get_recommended_album()['artist_name'] == 'New Band'
 
 
-def test_recommended_album_lists_library_artists_most_similar_first(lastfm_albums, seed_songs):
+def test_recommended_album_skips_hit_on_no_release(releases, seed_songs):
+    """A hit ListenBrainz puts on no release is passed over without a lookup."""
+    best, _, _ = seed_songs
+    Similar.objects.filter(id=_make_similar(best, 'Loose Band', 0.9).id).update(release_mbid='')
+    _make_similar(best, 'New Band', 0.3)
+
+    assert get_recommended_album()['artist_name'] == 'New Band'
+
+
+def test_recommended_album_lists_library_artists_most_similar_first(releases, seed_songs):
     """Each library artist is listed once, with the best match of its seeds."""
     best, low, owned = seed_songs
     _make_similar(owned, 'New Band', 0.4)
@@ -990,7 +1054,7 @@ def test_recommended_album_lists_library_artists_most_similar_first(lastfm_album
     ]
 
 
-def test_recommended_album_drops_artist_added_to_library(lastfm_albums, seed_songs):
+def test_recommended_album_drops_artist_added_to_library(releases, seed_songs):
     """An artist added since it was fetched is deleted, the next one is shown."""
     best, _, _ = seed_songs
     _make_similar(best, 'Maneskin', 0.9)
@@ -1003,7 +1067,7 @@ def test_recommended_album_drops_artist_added_to_library(lastfm_albums, seed_son
 
 @patch('main.views.update_next_similar_song', autospec=True)
 def test_recommended_view_requests_refresh_after_render(mock_update, rf, db):
-    """The stored result renders without waiting on last.fm, then asks for the refresh."""
+    """The stored result renders without waiting on ListenBrainz, then asks for the refresh."""
     response = similars_recommended_view(rf.get('/similars/recommended/'))
 
     mock_update.assert_not_called()
@@ -1057,16 +1121,16 @@ def test_recommended_view_shows_redone_seed(mock_update, rf, seed_songs):
 
 
 @patch('main.views.get_recommended_album', autospec=True)
-def test_recommended_view_shows_lastfm_error(mock_album, rf, db):
-    """A last.fm failure is shown in the column."""
-    mock_album.side_effect = pylast.WSError(None, '8', 'Operation failed')
+def test_recommended_view_shows_listenbrainz_error(mock_album, rf, db):
+    """A ListenBrainz failure is shown in the column."""
+    mock_album.side_effect = httpx2.ConnectError('Operation failed')
 
     response = similars_recommended_view(rf.get('/similars/recommended/'))
 
     assert 'Operation failed' in response.content.decode('utf-8')
 
 
-def test_remove_artist_deletes_only_that_artist(rf, lastfm_albums, seed_songs):
+def test_remove_artist_deletes_only_that_artist(rf, releases, seed_songs):
     """Every row of the removed artist goes, and the next one is shown."""
     best, low, _ = seed_songs
     _make_similar(best, 'New Band', 0.4)
@@ -1081,67 +1145,49 @@ def test_remove_artist_deletes_only_that_artist(rf, lastfm_albums, seed_songs):
 # more from artist: a new album with its best missing songs, else songs on owned albums
 
 
-def test_lastfm_endpoints_return_plain_data(lastfm):
-    """Top tracks, top albums and album tracks come back without pylast types."""
-    artist = lastfm.get_artist.return_value
-    artist.get_top_tracks.return_value = [
-        pylast.TopItem(SimpleNamespace(title='Hit'), '12'),
-    ]
-    artist.get_top_albums.return_value = [
-        pylast.TopItem(SimpleNamespace(title='Album', get_url=lambda: 'url'), '34'),
-    ]
-    lastfm.get_album.return_value.get_tracks.return_value = [SimpleNamespace(title='Hit')]
-    lastfm.get_track.return_value.get_album.return_value = SimpleNamespace(
-        get_title=lambda: 'Album', get_url=lambda: 'url'
-    )
-
-    fetched = (
-        get_artist_top_tracks('Band', 5),
-        get_artist_top_albums('Band', 5),
-        get_album_tracks('Band', 'Album'),
-        get_track_album('Band', 'Hit'),
-    )
-
-    assert fetched == ([('Hit', 12)], [('Album', 34, 'url')], ['Hit'], ('Album', 'url'))
-
-
-def test_track_album_none_when_lastfm_has_none(lastfm):
-    """A track last.fm puts on no album gives None."""
-    lastfm.get_track.return_value.get_album.return_value = None
-
-    assert get_track_album('Band', 'Hit') is None
-
-
 @pytest.fixture()
-def lastfm_missing():
-    """Seed Artist on last.fm: Seed Album owned (as a deluxe edition), New Album not."""
-    track_albums = {
-        'Hit': ('Seed Album (Deluxe Edition)', 'url-seed'),
-        'Deep Cut': ('New Album', 'url-new'),
-        'Other': ('New Album', 'url-new'),
-        'Filler': ('New Album', 'url-new'),
-    }
+def artist_recordings(song_files_exist):
+    """Seed Artist on ListenBrainz: Seed Album owned (as a deluxe edition), New Album not."""
+    top = [
+        ("Top Song's", 900, 'Seed Album', 'seed'),
+        ('Hit', 500, 'Seed Album (Deluxe Edition)', 'seed'),
+        ('Hit (Live)', 450, 'Seed Album', 'seed'),
+        ('Deep Cut', 400, 'New Album', 'new'),
+        ('Other', 300, 'New Album', 'new'),
+        ('Filler', 10, 'New Album', 'new'),
+    ]
+    listens = {'Deep Cut': 400, 'Other': 300, 'Filler': 10}
     with (
-        patch('main.discography.get_artist_top_tracks', autospec=True) as mock_tracks,
-        patch('main.discography.get_track_album', autospec=True) as mock_track_album,
-        patch('main.discography.get_album_tracks', autospec=True) as mock_album_tracks,
+        patch(
+            'main.discography.read_artist_mbid', autospec=True, return_value='artist'
+        ) as mock_mbid,
+        patch('main.discography.get_artist_top_recordings', autospec=True) as mock_top,
+        patch('main.discography.get_release', autospec=True) as mock_release,
+        patch(
+            'main.discography.get_recording_listens',
+            autospec=True,
+            side_effect=lambda mbids: {mbid: listens.get(mbid, 0) for mbid in mbids},
+        ),
     ):
-        mock_tracks.return_value = [
-            ("Top Song's", 900),
-            ('Hit', 500),
-            ('Hit (Live)', 450),
-            ('Deep Cut', 400),
-            ('Other', 300),
-            ('Filler', 10),
+        mock_top.return_value = [
+            {'name': name, 'listens': count, 'release_name': album, 'release_mbid': mbid}
+            for name, count, album, mbid in top
         ]
-        mock_track_album.side_effect = lambda artist, title: track_albums[title]
-        mock_album_tracks.side_effect = lambda artist, title: (
-            ['Deep Cut'] if title == 'Single' else ['Deep Cut', 'Other', 'Filler', 'Unknown']
-        )
-        yield track_albums
+        mock_release.side_effect = lambda mbid: {
+            'name': 'Single' if mbid == 'single' else 'New Album',
+            'url': f'url-{mbid}',
+            'tracks': [
+                (name, name)
+                for name in (
+                    ['Deep Cut'] if mbid == 'single' else ['Deep Cut', 'Other', 'Filler', 'Unknown']
+                )
+            ],
+        }
+        mock_top.read_mbid = mock_mbid
+        yield mock_top
 
 
-def test_missing_songs_suggest_first_new_album(lastfm_missing, seed_songs):
+def test_missing_songs_suggest_first_new_album(artist_recordings, seed_songs):
     """Owned songs and albums are passed over; the new album leads with the song that found it."""
     top, *_ = seed_songs
 
@@ -1158,11 +1204,12 @@ def test_missing_songs_suggest_first_new_album(lastfm_missing, seed_songs):
     }
 
 
-def test_missing_songs_on_owned_albums_listed(lastfm_missing, seed_songs):
+def test_missing_songs_on_owned_albums_listed(artist_recordings, seed_songs):
     """A single or no album is no new album; only the songs on owned albums are listed."""
     top, *_ = seed_songs
-    lastfm_missing['Deep Cut'] = ('Single', 'url-single')
-    lastfm_missing['Other'] = None
+    recordings = artist_recordings.return_value
+    recordings[3]['release_mbid'] = 'single'
+    recordings[4]['release_mbid'] = ''
 
     assert get_missing_songs(top.artist) == {
         'album': None,
@@ -1170,8 +1217,27 @@ def test_missing_songs_on_owned_albums_listed(lastfm_missing, seed_songs):
     }
 
 
+def test_missing_songs_without_artist_id_asks_nothing(artist_recordings, seed_songs):
+    """Files without a MusicBrainz artist id leave nothing to look up."""
+    top, *_ = seed_songs
+    artist_recordings.read_mbid.return_value = None
+
+    get_missing_songs(top.artist)
+
+    artist_recordings.assert_not_called()
+
+
+@pytest.fixture()
+def listenbrainz_token(settings):
+    """The ListenBrainz user token is set."""
+    settings.LISTENBRAINZ_TOKEN = 'token'  # noqa: S105
+    return settings.LISTENBRAINZ_TOKEN
+
+
 @patch('main.views.get_missing_songs', autospec=True, return_value={'album': None, 'songs': []})
-def test_artist_albums_view_sends_reviewed_artist_to_back(mock_albums, rf, seed_songs):
+def test_artist_albums_view_sends_reviewed_artist_to_back(
+    mock_albums, rf, listenbrainz_token, seed_songs
+):
     """The artist on screen goes to the back of the queue, not whoever is first in it."""
     reviewed = Artist.objects.get(slug='maneskin')
     Artist.objects.filter(slug='seed-artist').update(disco_at=timezone.now())
@@ -1184,7 +1250,9 @@ def test_artist_albums_view_sends_reviewed_artist_to_back(mock_albums, rf, seed_
 
 
 @patch('main.views.get_missing_songs', autospec=True, return_value={'album': None, 'songs': []})
-def test_artist_albums_view_says_when_nothing_found(mock_albums, rf, seed_songs):
+def test_artist_albums_view_says_when_nothing_found(
+    mock_albums, rf, listenbrainz_token, seed_songs
+):
     """No albums left is stated, not left blank."""
     response = similars_missing_albums_view(rf.get('/similars/missing_albums/'))
 
@@ -1192,18 +1260,25 @@ def test_artist_albums_view_says_when_nothing_found(mock_albums, rf, seed_songs)
 
 
 @patch('main.views.get_missing_songs', autospec=True)
-def test_artist_albums_view_shows_lastfm_error(mock_albums, rf, seed_songs):
-    """A last.fm failure is shown in the column."""
-    mock_albums.side_effect = pylast.WSError(None, '8', 'Operation failed')
+def test_artist_albums_view_shows_listenbrainz_error(
+    mock_albums, rf, listenbrainz_token, seed_songs
+):
+    """A ListenBrainz failure is shown in the column."""
+    mock_albums.side_effect = httpx2.ConnectError('Operation failed')
 
     response = similars_missing_albums_view(rf.get('/similars/missing_albums/'))
 
     assert 'Operation failed' in response.content.decode('utf-8')
 
 
-def test_straighten_quotes_plains_unicode_hyphens():
-    """Last.fm finds no album tracks under the unicode hyphen spelling of blink-182."""
-    assert straighten_quotes('blink\u2010182') == 'blink-182'
+@patch('main.views.get_missing_songs', autospec=True)
+def test_artist_albums_view_asks_for_the_token(mock_albums, rf, settings, seed_songs):
+    """Without the token nothing is asked and the column says how to get one."""
+    settings.LISTENBRAINZ_TOKEN = ''
+
+    response = similars_missing_albums_view(rf.get('/similars/missing_albums/'))
+
+    assert 'LISTENBRAINZ_TOKEN' in response.content.decode('utf-8')
 
 
 # get_next_song: skipping unplayed songs while the history window is short
@@ -2075,6 +2150,13 @@ def test_read_artist_mbid(editable_song, tags, mbid):
     """The first album artist id is read off the tags; untagged files have none."""
     with patch('main.musicfiles.mutagen.File', autospec=True, return_value=tags):
         assert read_artist_mbid(editable_song) == mbid
+
+
+def test_read_recording_mbid(editable_song):
+    """The recording id is read off the tags."""
+    tags = {'musicbrainz_trackid': ['rec']}
+    with patch('main.musicfiles.mutagen.File', autospec=True, return_value=tags):
+        assert read_recording_mbid(editable_song) == 'rec'
 
 
 def test_fetchbackgrounds_needs_the_api_key(settings):

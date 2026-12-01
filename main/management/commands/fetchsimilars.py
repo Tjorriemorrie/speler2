@@ -16,7 +16,7 @@ class Command(BaseCommand):
     help = 'Fetches the similar songs of every seed song not fetched yet. Safe to rerun.'
 
     def handle(self, *args, **options):
-        """Fetch until every seed is done or last.fm keeps failing."""
+        """Fetch until every seed is done or ListenBrainz keeps failing."""
         failures = 0
         while failures < MAX_FAILURES_IN_A_ROW and has_unfetched_seeds():
             if update_next_similar_song():

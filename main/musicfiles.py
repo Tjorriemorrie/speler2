@@ -250,6 +250,13 @@ def read_artist_mbid(song: Song) -> str | None:
     return ids[0] if ids else None
 
 
+def read_recording_mbid(song: Song) -> str | None:
+    """Get the MusicBrainz recording id the file is tagged with (Picard writes it)."""
+    audio = mutagen.File(song.file_path(), easy=True)
+    ids = audio.get('musicbrainz_trackid') if audio else None
+    return ids[0] if ids else None
+
+
 def validate_songs(*args, delete: bool = True, **kwargs) -> List[Song]:
     """Ensure songs in db has files."""
     logger.info('Validating songs...')

@@ -1,31 +1,21 @@
 import logging
 from datetime import timedelta
 
-import pylast
-from django.conf import settings
+import httpx2
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Count, F, Max, Sum, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
 
-from main.discography import MIN_ALBUM_TRACKS, get_stand_out_tracks, get_track_playcounts
-from main.lastfm_service import (
-    _owned_artists,
-    artist_slug,
-    get_album_tracks,
-    get_artist_top_albums,
-    get_similar_tracks,
-    get_track_album,
-    straighten_quotes,
-    track_slug,
-)
+from main.discography import MIN_ALBUM_TRACKS, get_stand_out_tracks
+from main.lastfm_service import _owned_artists, artist_slug, track_slug
+from main.listenbrainz_service import get_recording_listens, get_release, get_similar_recordings
 from main.models import Artist, Similar, Song
+from main.musicfiles import read_recording_mbid
 
 logger = logging.getLogger(__name__)
 
-# as many as last.fm gives: it stops around 250, whatever the limit
-SIMILARS_FETCH_LIMIT = 250
 # each artist's best songs are the seeds
 SIMILARS_SEED_SONGS = 3
 # an artist's place in this order sets the weight of its seeds
@@ -42,8 +32,9 @@ SIMILARS_SEED_ORDERING = (
 )
 # once every seed is fetched, at most one is redone per this interval
 SIMILARS_REFETCH_INTERVAL = timedelta(hours=1)
-# what makes a song a hit; applied when ranking, so changing it needs no refetch
-HIT_MIN_PLAYS = 1_000_000
+# what makes a song a hit, in ListenBrainz listens (last.fm counts ran ~11x higher, its bar was
+# 1M plays); applied when ranking, so changing it needs no refetch
+HIT_MIN_PLAYS = 100_000
 # library artists listed under the recommended album as the artists it is similar to
 SIMILARS_ARTISTS_SHOWN = 5
 # the hit and the album's stand-out tracks after it
@@ -100,16 +91,10 @@ def update_next_similar_song() -> bool:
 
     Returns whether a seed was marked done, so a batch can tell an outage from progress.
     """
-    if not settings.LASTFM_ENABLE:
-        logger.info('🎵 LastFM disabled, not updating similar songs')
-        return False
-
     seed_ids = _get_seed_ids()
     # a song fallen out of the seeds no longer recommends; it is fetched anew if it comes back
     count_dropped, _ = Similar.objects.exclude(song_id__in=seed_ids).delete()
-    Song.objects.exclude(id__in=seed_ids).filter(similars_at__isnull=False).update(
-        similars_at=None
-    )
+    Song.objects.exclude(id__in=seed_ids).filter(similars_at__isnull=False).update(similars_at=None)
     if count_dropped:
         logger.info(f'🎵 Dropped similar songs of former seeds: deleted={count_dropped}')
 
@@ -130,32 +115,38 @@ def update_next_similar_song() -> bool:
         logger.info('🎵 No songs in the library, nothing to update')
         return False
 
-    seed_artist = straighten_quotes(seed.artist.name)
-    seed_title = straighten_quotes(seed.name)
+    seed_artist = seed.artist.name
+    seed_title = seed.name
+    # the file may be away while it is being moved; it is tried again on the next update
+    if not seed.file_exists():
+        logger.warning(
+            f'⚠️ Seed song file missing, retrying next update: song_id={seed.id}, '
+            f'artist={seed_artist}, title={seed_title}'
+        )
+        return False
     logger.info(
         f'🎵 Fetching similar songs: song_id={seed.id}, artist={seed_artist}, title={seed_title}'
     )
-    try:
-        similar_tracks = get_similar_tracks(seed_artist, seed_title, SIMILARS_FETCH_LIMIT)
-    except pylast.PyLastError as exc:
-        # unknown song is final, so it must not block the songs after it; the rest is retried
-        if not (
-            isinstance(exc, pylast.WSError) and exc.status == str(pylast.STATUS_INVALID_PARAMS)
-        ):
+    # a song without a recording id has none to find, like one ListenBrainz does not know
+    similar_tracks, listens = [], {}
+    if recording_mbid := read_recording_mbid(seed):
+        try:
+            similar_tracks = get_similar_recordings(recording_mbid)
+            listens = get_recording_listens([track['recording_mbid'] for track in similar_tracks])
+        except httpx2.HTTPError as exc:
             logger.warning(
-                f'⚠️ Fetching similar songs from LastFM failed, retrying next update: '
+                f'⚠️ Fetching similar songs from ListenBrainz failed, retrying next update: '
                 f'song_id={seed.id}, artist={seed_artist}, title={seed_title}, error={exc}'
             )
             return False
-        logger.warning(
-            f'⚠️ Song not found on LastFM, marking it done: song_id={seed.id}, '
-            f'artist={seed_artist}, title={seed_title}'
-        )
-        similar_tracks = []
+    else:
+        logger.info(f'🎵 No MusicBrainz recording id in the tags: song_id={seed.id}')
 
     # only artists not in the library are recommended, owned ones get "more from artist"
     owned_artists = _owned_artists({artist_slug(track['artist']) for track in similar_tracks})
     weight = _get_artist_weight(seed.artist_id)
+    # scores are co-listen counts, so the seed's best similar song is the match of 1
+    top_score = max((track['score'] for track in similar_tracks), default=1)
     seen = set()
     count_skipped = 0
     now = timezone.now()
@@ -167,6 +158,7 @@ def update_next_similar_song() -> bool:
             count_skipped += 1
             continue
         seen.add(key)
+        match = track['score'] / top_score
         similars.append(
             Similar(
                 song=seed,
@@ -174,9 +166,10 @@ def update_next_similar_song() -> bool:
                 artist_slug=key[0],
                 track_name=track['name'],
                 track_slug=key[1],
-                match=track['match'],
-                playcount=track['playcount'],
-                score=weight * track['match'],
+                release_mbid=track['release_mbid'],
+                match=match,
+                playcount=listens.get(track['recording_mbid'], 0),
+                score=weight * match,
                 scraped_at=now,
             )
         )
@@ -197,23 +190,17 @@ def update_next_similar_song() -> bool:
 
 def _fetch_hit_album(best: dict) -> dict:
     """Get the hit's album with its stand-out tracks, the hit first; empty when there is none."""
-    name = straighten_quotes(best['artist_name'])
-    album = get_track_album(name, best['track_name'])
-    track_names = get_album_tracks(name, album[0]) if album else []
-    # last.fm often files a hit under its single, so the artist's top album stands in
-    if len(track_names) < MIN_ALBUM_TRACKS:
-        top_albums = get_artist_top_albums(name, 1)
-        if not top_albums:
-            return {}
-        album = (top_albums[0][0], top_albums[0][2])
-        track_names = get_album_tracks(name, album[0])
+    # a hit on no release, or filed under its single, is passed over
+    if not best['release_mbid']:
+        return {}
+    album = get_release(best['release_mbid'])
+    if len(album['tracks']) < MIN_ALBUM_TRACKS:
+        return {}
     hit = {'name': best['track_name'], 'playcount': best['playcount']}
-    others = get_stand_out_tracks(
-        name, album[0], track_names, get_track_playcounts(name), {best['track_slug']}
-    )
+    others = get_stand_out_tracks(best['artist_name'], album, {best['track_slug']})
     return {
-        'name': album[0],
-        'url': album[1],
+        'name': album['name'],
+        'url': album['url'],
         'tracks': [hit, *others][:SIMILARS_TRACKS_SHOWN],
     }
 
@@ -242,6 +229,7 @@ def get_recommended_album() -> dict | None:
             artist_name=Max('artist_name'),
             track_name=Max('track_name'),
             playcount=Max('playcount'),
+            release_mbid=Max('release_mbid'),
         )
         .order_by('-total_score')
     )

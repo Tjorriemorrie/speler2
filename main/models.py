@@ -210,13 +210,14 @@ class Billboard(Timestamp):
 
 
 class Similar(Timestamp):
-    """A last.fm similar song by a new artist, recommended by a library song."""
+    """A ListenBrainz similar song by a new artist, recommended by a library song."""
 
     song = models.ForeignKey(Song, on_delete=models.CASCADE, related_name='similars')
     artist_name = models.CharField(max_length=250)
     artist_slug = models.SlugField(max_length=250)
     track_name = models.CharField(max_length=250)
     track_slug = models.SlugField(max_length=250)
+    release_mbid = models.CharField(max_length=36, blank=True, default='')
     match = models.FloatField()
     playcount = models.BigIntegerField()
     score = models.FloatField()

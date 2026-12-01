@@ -217,45 +217,64 @@ without requiring the user to repeat the information later.
 - `get_match` has no lookback limit: it walks the whole history, latest play first, for two songs
   with no rating among the three, until the song has its `RATINGS_PER_PLAY` per play.
 
-## Similars (last.fm)
+## Similars (ListenBrainz)
 
-- `main/lastfm_service.py` only calls last.fm endpoints and returns plain data (titles,
-  playcounts, urls); business logic built on them lives in other modules (`main/discography.py`,
-  `main/similars.py`).
-- "More from artist" (`discography.py`, `get_missing_songs`) reuses `Artist.disco_at` as the
-  reviewed marker. It walks the artist's top tracks not owned, best first, looking up each one's
-  album (`track.getInfo`, one call per song) for up to `MISSING_SONGS_CHECKED` (3) songs. The
-  first song on an album not owned (matched by `track_slug`, so "(Deluxe Edition)" still counts as
-  owned) wins: only that album is shown, with that song plus its next best stand-out tracks, 3 in
-  all. If every checked song is on an owned album, those songs are listed with their albums. A
-  song last.fm puts on no album, or on one under `MIN_ALBUM_TRACKS` (4: last.fm often files a hit
-  under its single), uses up a check but isn't listed. Stand-out tracks are the best
-  `STAND_OUT_TRACKS_SHARE` (a quarter, rounded up: 3 of a usual 12) of the album's tracks by
-  last.fm playcount, without the owned ones (`get_stand_out_tracks`). A fixed share, not a
-  cutoff: the mean let 6 through on albums with weak deep cuts, and mean + stdev leaves only the
-  hit. The Wikipedia scraper (`scrape_studio_albums`) is kept but no longer wired to a view.
+- Last.fm put every API method except scrobbling behind Pro on 2026-12-01 (error 33 "Pro
+  Required"), and the user only uses free services. Scrobbling stays on last.fm; both similars
+  panels read ListenBrainz + MusicBrainz, by MusicBrainz id off the Picard tags
+  (`read_artist_mbid`, `read_recording_mbid`), so no name lookups.
+- `main/listenbrainz_service.py` only calls endpoints and returns plain data; business logic lives
+  in `main/discography.py` and `main/similars.py`. The slug helpers and `_owned_*` stayed in
+  `lastfm_service.py`.
+- Endpoints: labs `similar-recordings` (song-to-song, session co-listens, up to 100, an integer
+  `score`; unknown recording gives `[]`), `POST /1/popularity/recording` (listen counts, `null`
+  = 0), `/1/popularity/top-recordings-for-artist/<mbid>` (each with its release), MusicBrainz
+  `release/<mbid>?inc=recordings+release-groups` for track lists (ListenBrainz has none).
+  MusicBrainz often answers 503 with `Retry-After: 1`, so `get_release` retries.
+- `api.listenbrainz.org` and `musicbrainz.org` drop fresh TLS handshakes at random
+  (`SSL: UNEXPECTED_EOF_WHILE_READING`, up to 7 in 10; curl/schannel is unaffected), so every call
+  goes through the module's shared `CLIENT` with `HTTPTransport(retries=...)`. Don't go back to
+  bare `httpx2.get` there.
+- Only top-recordings-for-artist needs a token (`LISTENBRAINZ_TOKEN` in `.env`, free at
+  listenbrainz.org/settings, sent as `Authorization: Token <t>`); without it "more from artist"
+  says so and asks nothing. Both hosts want the `Speler/2.0 (<repo url>)` agent. Rate limit
+  30 calls per 10 s.
+- Listen counts run ~11x below last.fm's for the same song (median over 52 matched songs), so
+  `HIT_MIN_PLAYS` is 100k listens where last.fm's was 1M plays.
+- "More from artist" (`get_missing_songs`) reuses `Artist.disco_at` as the reviewed marker. It
+  walks the artist's top recordings not owned, best first, for up to `MISSING_SONGS_CHECKED` (3)
+  songs; each carries its release, so no per-song lookup. The first song on an album not owned
+  (matched by `track_slug`, so "(Deluxe Edition)" still counts as owned) wins: only that album is
+  shown, with that song plus its next best stand-out tracks, 3 in all. If every checked song is on
+  an owned album, those songs are listed with their albums. A song on no release, or on one under
+  `MIN_ALBUM_TRACKS` (4: a single), uses up a check but isn't listed. Stand-out tracks are the
+  best `STAND_OUT_TRACKS_SHARE` (a quarter, rounded up: 3 of a usual 12) of the album's tracks by
+  listen count, without the owned ones (`get_stand_out_tracks`). A fixed share, not a cutoff: the
+  mean let 6 through on albums with weak deep cuts, and mean + stdev leaves only the hit. The
+  Wikipedia scraper (`scrape_studio_albums`) is kept but no longer wired to a view.
 - "More from artist" cycles strictly: the oldest `disco_at` is shown until the refresh button sends
   that displayed artist (`?reviewed=<id>`, never "whoever is first") to the back with `disco_at = now`.
   Reloading the page does not advance it. No per-album delay: every artist gets one turn per pass.
 - "Recommended album" (`similars.py`) is for very popular hits, one-hit wonders especially, not
   for finding similar artists: seeds are each artist's best `SIMILARS_SEED_SONGS` (3) songs, and
-  each stores all its similar songs (one `track.getSimilar` call; last.fm stops around 250 whatever
-  the limit) as `Similar` rows scored match × the seed artist's inverse percentile rank (best
-  artist 1, worst nearly 0). The song with the highest summed score and at least `HIT_MIN_PLAYS`
-  (1M) plays wins. Use a minimum, not a playcount multiplier: raw plays favour the famous songs of
-  famous bands, log plays change nothing. It is applied when ranking, so changing it needs no
-  refetch. pylast's `get_similar` drops the playcount, so `get_similar_tracks` reads the response.
-- The recommended album is the hit's album, or the artist's last.fm top album when the hit is on
-  none or on one under `MIN_ALBUM_TRACKS`; the hit is listed first, then its stand-out tracks as in
-  "more from artist", 3 in all. The summed score is only for ranking; it is not a percentage, so it
-  is not shown. Listed under it are the user's library artists that recommended it, with their
-  best match, up to `SIMILARS_ARTISTS_SHOWN` (5). Only the winning hit's album and tracks are
-  looked up, cached in `default` for 16 h.
+  each stores its similar recordings as `Similar` rows with their listen count and
+  `release_mbid`. `match` is the score over the seed's best score (best = 1); the row's score is
+  match × the seed artist's inverse percentile rank (best artist 1, worst nearly 0). The song with
+  the highest summed score and at least `HIT_MIN_PLAYS` listens wins. Use a minimum, not a
+  playcount multiplier: raw plays favour the famous songs of famous bands, log plays change
+  nothing. It is applied when ranking, so changing it needs no refetch.
+- The recommended album is the hit's release; a hit on no release or on a single is passed over
+  for the next (the last.fm "artist's top album" fallback was dropped). The hit is listed first,
+  then its stand-out tracks as in "more from artist", 3 in all. The summed score is only for
+  ranking; it is not a percentage, so it is not shown. Listed under it are the user's library
+  artists that recommended it, with their best match, up to `SIMILARS_ARTISTS_SHOWN` (5). Only the
+  winning hit's album and tracks are looked up, cached in `default` for 16 h. Album links go to
+  the ListenBrainz album (release group) page.
 - Render first, fetch after: `snippet_similars_recommended.html` renders from the stored `Similar`
   rows, and only when `refreshed` is false carries an `hx-trigger="load"` element that re-requests
   the view with `?refresh=1`, which fetches one seed song. The refresh render must not carry the
   trigger again, or it loops. Reuse this for any other slow external call on page load.
-- A first pass over the ~600 seeds is too slow for page loads (~3 s per call): run
+- A first pass over the ~600 seeds is too slow for page loads (~3 s per seed): run
   `manage.py fetchsimilars`, which fetches every unfetched seed, rides out failures and is safe to
   rerun. After that, never fetched still goes first, then the oldest `similars_at` is redone, at
   most one per `SIMILARS_REFETCH_INTERVAL` (1 h). The score keeps the artist's rank as of the fetch
@@ -263,22 +282,18 @@ without requiring the user to repeat the information later.
   the seeds has its rows deleted and `similars_at` cleared on the next update, so it stops
   recommending and is fetched first if it comes back. Progress shows `(done/total)` during the
   first pass, then `(total done - redid #n)`.
-- `Song.similars_at` marks a seed done even with zero results (about a quarter of songs have none);
-  the rows can't be the marker because removing a recommendation deletes them. Last.fm "not found"
-  (`WSError` status `'6'`, a string) is final; any other `PyLastError` (5xx carry an int status)
-  leaves the song for retry.
+- `Song.similars_at` marks a seed done even with zero results (many songs have none, and a file
+  without a recording id has none to find); the rows can't be the marker because removing a
+  recommendation deletes them. Any `httpx2.HTTPError` leaves the song for retry, and so does a
+  seed whose file is missing (being moved).
 - Recommendations are only of artists not in the library: owned artists are skipped on save and
   their rows deleted on render if the artist was added since. Owned artists are covered by "more
   from artist" instead.
 - Matching to the library is by `artist_slug` (= `Artist.slug`, `slugify(unidecode())`) plus
   `track_slug` (same, bracketed suffixes dropped). Never compare raw names.
-- Scrobbling blocks playback, so it gets one attempt at pylast's default timeout; the similars
-  fetch has nothing waiting on it and may take longer. pylast 5.3 hardcodes `httpx.Timeout(5,
-  read=10)` inside `_Request._download_response` with no setting, and patching it is process-wide
-  (a concurrent scrobble would inherit it), so the similars fetch retries `NetworkError` instead
-  (`SIMILARS_FETCH_ATTEMPTS`).
-- Log pylast errors with `{exc}`, never `{exc!r}`: `NetworkError`'s repr carries the
-  `LastFMNetwork`, i.e. the api key, secret and session key.
+- Scrobbling blocks playback, so it gets one attempt at pylast's default timeout. Log pylast
+  errors with `{exc}`, never `{exc!r}`: `NetworkError`'s repr carries the `LastFMNetwork`, i.e.
+  the api key, secret and session key.
 
 ## Database
 

@@ -20,10 +20,6 @@ from main.models import Artist, History, Song
 
 logger = logging.getLogger(__name__)
 
-# pylast fixes its timeout (5s connect, 10s read) for every call, so the fetch gets more time by
-# retrying; a scrobble keeps its single attempt, since playback waits on it
-SIMILARS_FETCH_ATTEMPTS = 3
-
 
 def get_network() -> LastFMNetwork:
     """Get network."""
@@ -71,12 +67,6 @@ def track_slug(name: str) -> str:
     return slugify(unidecode(re.sub(r'\s*[(\[][^)\]]*[)\]]', '', name)))
 
 
-def straighten_quotes(text: str) -> str:
-    """Replace curly apostrophes and unicode hyphens, which last.fm does not match to plain."""
-    text = text.replace('’', "'").replace('‘', "'")
-    return text.replace('\u2010', '-').replace('\u2011', '-')
-
-
 def _owned_artists(artist_slugs: set[str]) -> set[str]:
     """Get the slugs of these artists that are in the library."""
     owned = set(Artist.objects.filter(slug__in=artist_slugs).values_list('slug', flat=True))
@@ -90,77 +80,6 @@ def _owned_tracks(artist_slugs: set[str]) -> set[tuple[str, str]]:
     owned = {(slug, track_slug(name)) for slug, name in songs}
     logger.info(f'🎵 Listed owned tracks: artists_count={len(artist_slugs)}, owned={len(owned)}')
     return owned
-
-
-def get_similar_tracks(artist_name: str, title: str, limit: int) -> list[dict]:
-    """Get the song's similar songs as artist, name, match and playcount, retrying network errors.
-
-    pylast's Track.get_similar drops the playcount, so the response is read here.
-    """
-    track = get_network().get_track(artist_name, title)
-    params = {**track._get_params(), 'limit': limit, 'autocorrect': 1}
-    for attempt in range(1, SIMILARS_FETCH_ATTEMPTS + 1):
-        try:
-            doc = track._request('track.getSimilar', True, params)
-        except pylast.NetworkError as exc:
-            if attempt == SIMILARS_FETCH_ATTEMPTS:
-                logger.warning(
-                    f'⚠️ LastFM network error on the last attempt, giving up: '
-                    f'artist={artist_name}, title={title}, attempts={attempt}'
-                )
-                raise
-            logger.warning(
-                f'⚠️ LastFM network error, retrying: artist={artist_name}, title={title}, '
-                f'attempt={attempt}, error={exc}'
-            )
-            continue
-        similar_tracks = [
-            {
-                'name': pylast._extract(node, 'name'),
-                # the track's own name comes first, its artist's is the second
-                'artist': pylast._extract(node, 'name', 1),
-                'match': float(pylast._extract(node, 'match')),
-                'playcount': int(pylast._extract(node, 'playcount') or 0),
-            }
-            for node in doc.getElementsByTagName('track')
-        ]
-        logger.info(
-            f'🎵 Fetched similar songs: artist={artist_name}, title={title}, attempt={attempt}, '
-            f'count={len(similar_tracks)}'
-        )
-        return similar_tracks
-
-
-def get_artist_top_tracks(artist_name: str, limit: int) -> list[tuple[str, int]]:
-    """Get the artist's most played tracks as (title, playcount)."""
-    top_tracks = get_network().get_artist(artist_name).get_top_tracks(limit=limit)
-    logger.info(f'🎵 Fetched artist top tracks: artist={artist_name}, count={len(top_tracks)}')
-    return [(top.item.title, int(top.weight)) for top in top_tracks]
-
-
-def get_artist_top_albums(artist_name: str, limit: int) -> list[tuple[str, int, str]]:
-    """Get the artist's most played albums as (title, playcount, url)."""
-    top_albums = get_network().get_artist(artist_name).get_top_albums(limit=limit)
-    logger.info(f'🎵 Fetched artist top albums: artist={artist_name}, count={len(top_albums)}')
-    return [(top.item.title, int(top.weight), top.item.get_url()) for top in top_albums]
-
-
-def get_track_album(artist_name: str, title: str) -> tuple[str, str] | None:
-    """Get the (title, url) of the album last.fm puts the track on, None when it has none."""
-    album = get_network().get_track(artist_name, title).get_album()
-    logger.info(f'🎵 Fetched track album: artist={artist_name}, track={title}, album={album}')
-    if album is None:
-        return None
-    return album.get_title(), album.get_url()
-
-
-def get_album_tracks(artist_name: str, album_title: str) -> list[str]:
-    """Get the titles of the album's tracks."""
-    tracks = get_network().get_album(artist_name, album_title).get_tracks()
-    logger.info(
-        f'🎵 Fetched album tracks: artist={artist_name}, album={album_title}, count={len(tracks)}'
-    )
-    return [track.title for track in tracks]
 
 
 # class LastFm(LastFMNetwork):

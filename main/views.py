@@ -2,6 +2,7 @@ import logging
 import mimetypes
 import re
 
+import httpx2
 from curl_cffi.requests.exceptions import RequestException as CurlRequestException
 from django.conf import settings
 from django.core.cache import cache
@@ -15,7 +16,6 @@ from django.views.decorators.cache import never_cache
 from django_filters.views import FilterMixin
 from django_tables2 import SingleTableView
 from mutagen import MutagenError
-from pylast import PyLastError
 
 from main.backgrounds import fetch_backgrounds, list_backgrounds
 from main.constants import GENRE_CHOICES
@@ -545,7 +545,7 @@ def song_title_view(request: WSGIRequest, song_id: int) -> HttpResponse:
 
 
 def similars_view(request):
-    """Get artist to review and new bands from LastFM."""
+    """Get artist to review and new bands from ListenBrainz."""
     return render(request, 'main/partial_similars.html')
 
 
@@ -556,13 +556,17 @@ def similars_missing_albums_view(request):
 
     # only plain dicts are cached, the artist row is read fresh on every render
     cache_key = f'artist_missing_songs_{artist.id}'
-    if (missing := cache.get(cache_key)) is None:
+    if not settings.LISTENBRAINZ_TOKEN:
+        ctx['error'] = 'Set LISTENBRAINZ_TOKEN in .env (free at listenbrainz.org/settings).'
+        missing = {'album': None, 'songs': []}
+    elif (missing := cache.get(cache_key)) is None:
         try:
             missing = get_missing_songs(artist)
             cache.set(cache_key, missing, timeout=3600 * 16)
-        except PyLastError as exc:
+        except httpx2.HTTPError as exc:
             logger.warning(
-                f'⚠️ Fetching missing songs from LastFM failed: artist={artist.name}, error={exc}'
+                f'⚠️ Fetching missing songs from ListenBrainz failed: artist={artist.name}, '
+                f'error={exc}'
             )
             ctx['error'] = str(exc)
             missing = {'album': None, 'songs': []}
@@ -578,7 +582,7 @@ def similars_missing_albums_view(request):
 def similars_recommended_view(request):
     """Show the recommended album as stored, then (on refresh) after fetching the next song's."""
     # the stored result renders straight away; its snippet then requests the refresh, so the
-    # slow last.fm call never holds up the page
+    # slow ListenBrainz call never holds up the page
     refresh = bool(request.GET.get('refresh'))
     if refresh:
         update_next_similar_song()
@@ -591,8 +595,8 @@ def similars_recommended_view(request):
     }
     try:
         ctx['recommended'] = get_recommended_album()
-    except PyLastError as exc:
-        logger.warning(f'⚠️ Fetching recommended album from LastFM failed: error={exc}')
+    except httpx2.HTTPError as exc:
+        logger.warning(f'⚠️ Fetching recommended album from ListenBrainz failed: error={exc}')
         ctx['error'] = str(exc)
         ctx['recommended'] = None
 

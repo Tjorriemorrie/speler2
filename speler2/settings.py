@@ -249,4 +249,7 @@ HUGGING_FACE_API = env.str('HUGGING_FACE_API')
 
 FANARTTV_API_KEY = env.str('FANARTTV_API_KEY', '')
 
+# free from listenbrainz.org/settings; top recordings for an artist refuses calls without it
+LISTENBRAINZ_TOKEN = env.str('LISTENBRAINZ_TOKEN', '')
+
 SOUNDS_DIR = BASE_DIR / 'main' / 'static' / 'main' / 'sounds'
